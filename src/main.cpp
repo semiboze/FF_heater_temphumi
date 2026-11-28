@@ -28,8 +28,9 @@ uint64_t sensorNonce = 0, parentNonce = 0;
 constexpr uint32_t HANDSHAKE_TIMEOUT_MS = 3000;
 constexpr uint32_t CONFIG_WINDOW_MS = 1500;
 
-#define PIN_DHT_ROOM 13
-#define PIN_DHT_DUCT 14
+// ==================== ピン定義 ==2026年11月28日 逆転 ======
+#define PIN_DHT_ROOM 14
+#define PIN_DHT_DUCT 13
 #define PIN_BATTERY  34
 
 // ==================== データ構造 ====================
