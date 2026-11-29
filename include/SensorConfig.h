@@ -6,8 +6,8 @@ namespace ffheater {
 // Separate protocol: do not change the legacy 24-byte SensorData payload.
 constexpr uint16_t CONFIG_MAGIC = 0x5343;
 constexpr uint8_t CONFIG_VERSION = 1;
-enum ConfigOp : uint8_t { CONFIG_GET = 1, CONFIG_SET = 2, CONFIG_REPORT = 3 };
-enum ConfigStatus : uint8_t { CONFIG_OK = 0, CONFIG_BAD_VALUE = 1, CONFIG_SAVE_ERROR = 2 };
+enum ConfigOp : uint8_t { CONFIG_GET = 1, CONFIG_SET = 2, CONFIG_REPORT = 3, CONFIG_OTA = 4 };
+enum ConfigStatus : uint8_t { CONFIG_OK = 0, CONFIG_BAD_VALUE = 1, CONFIG_SAVE_ERROR = 2, CONFIG_OTA_READY = 3, CONFIG_OTA_UNAVAILABLE = 4 };
 #pragma pack(push, 1)
 struct ConfigFrame {
     uint16_t magic = CONFIG_MAGIC;
@@ -35,6 +35,6 @@ inline bool decodeConfig(const uint8_t* bytes, int length, ConfigFrame& frame) {
     if (!bytes || length != static_cast<int>(sizeof(frame))) return false;
     std::memcpy(&frame, bytes, sizeof(frame));
     return frame.magic == CONFIG_MAGIC && frame.version == CONFIG_VERSION &&
-           (frame.op == CONFIG_GET || frame.op == CONFIG_SET || frame.op == CONFIG_REPORT);
+           (frame.op == CONFIG_GET || frame.op == CONFIG_SET || frame.op == CONFIG_REPORT || frame.op == CONFIG_OTA);
 }
 } // namespace ffheater

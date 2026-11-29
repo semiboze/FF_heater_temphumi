@@ -10,6 +10,8 @@
 #include "SensorConfig.h"
 #include "EspNowWire.h"
 #include "EspNowKeys.h"
+#include "OtaMaintenance.h"
+#include <esp_system.h>
 #include <esp_sleep.h>
 #include <esp_mac.h>
 #include <math.h>
@@ -64,6 +66,8 @@ struct RadioRx {
 StoredSettings sensorSettings;
 QueueHandle_t configQueue = nullptr;
 Preferences sensorPrefs;
+ffheater::OtaMaintenance sensorOta;
+constexpr unsigned SENSOR_FW_VERSION = 2;
 
 bool validStored(const StoredSettings& saved) {
     ffheater::ConfigFrame frame{};
@@ -107,7 +111,12 @@ void replyToConfig(const ffnow::ConfigSecureFrame& incoming) {
     reply.config.op = ffheater::CONFIG_REPORT;
     reply.config.requestId = incoming.config.requestId;
     reply.config.status = ffheater::CONFIG_OK;
-    if (incoming.config.op == ffheater::CONFIG_SET) {
+    if (incoming.config.op == ffheater::CONFIG_OTA) {
+        // The request must be nonce-bound, encrypted and received from the
+        // paired parent, during its explicitly initiated maintenance session.
+        const bool started = sensorOta.start(millis());
+        reply.config.status = started ? ffheater::CONFIG_OTA_READY : ffheater::CONFIG_OTA_UNAVAILABLE;
+    } else if (incoming.config.op == ffheater::CONFIG_SET) {
         if (!ffheater::validConfig(incoming.config)) {
             reply.config.status = ffheater::CONFIG_BAD_VALUE;
         } else {
@@ -121,6 +130,7 @@ void replyToConfig(const ffnow::ConfigSecureFrame& incoming) {
     reply.config.roomTenths = sensorSettings.roomTenths;
     reply.config.ductTenths = sensorSettings.ductTenths;
     reply.config.sleepSeconds = sensorSettings.sleepSeconds;
+    reply.config.reserved = SENSOR_FW_VERSION;
     sendCompleted.store(false);
     esp_now_send(parentMac, reinterpret_cast<const uint8_t*>(&reply), sizeof(reply));
     const uint32_t started = millis();
@@ -197,7 +207,22 @@ void readSensors() {
 String maintenanceLine;
 bool nextRestart = false;
 void sensorNowCommand(const String& cmd) {
-    if (cmd == "NOW STATUS") {
+    if (cmd == "OTA STATUS") {
+        Serial.printf("Sensor OTA password: %s / partitions: %s\n", sensorOta.configured() ? "SET" : "NOT SET", sensorOta.supported() ? "READY" : "UNSUPPORTED");
+    } else if (cmd == "OTA INIT" || cmd == "OTA RESET") {
+        if (cmd == "OTA INIT" && sensorOta.configured()) {
+            Serial.println("OTA password already set; use OTA RESET to replace it"); return;
+        }
+        char password[25]{};
+        snprintf(password, sizeof(password), "%08lx%08lx%08lx",
+            static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()));
+        if (sensorPrefs.putString("otapass", password) != 24) {
+            Serial.println("ERROR: OTA password save failed"); return;
+        }
+        sensorOta.configure(String(password));
+        Serial.printf("Sensor OTA Wi-Fi password (save locally, shown once): %s\n", password);
+        memset(password, 0, sizeof(password));
+    } else if (cmd == "NOW STATUS") {
         Serial.print("Key present: "); Serial.println(nowPrefs.getBytesLength("root") == 16 ? "YES" : "NO");
         Serial.print("Parent STA MAC: ");
         for (int i=0;i<6;++i) { if(i) Serial.print(':'); if (parentMac[i] < 16) Serial.print('0'); Serial.print(parentMac[i], HEX); }
@@ -225,7 +250,7 @@ void sensorNowCommand(const String& cmd) {
         memcpy(parentMac, mac, 6);
         Serial.println("Parent MAC saved. Restarting sensor.");
         nextRestart = true;
-    } else if (cmd.length()) Serial.println("Commands: NOW STATUS / NOW SET <32-hex-key> / NOW PARENT <MAC>");
+    } else if (cmd.length()) Serial.println("Commands: NOW STATUS / NOW SET <32-hex-key> / NOW PARENT <MAC> / OTA STATUS / OTA INIT / OTA RESET");
 }
 void pollSensorSerial() {
     while (Serial.available()) {
@@ -247,6 +272,8 @@ bool sendAndWait(const uint8_t* payload, size_t size, uint32_t timeoutMs) {
 void setup() {
     Serial.begin(115200);
     loadSettings();
+    sensorOta.configure(sensorPrefs.getString("otapass", ""));
+    Serial.printf("Sensor firmware v%u / OTA target: %s\n", SENSOR_FW_VERSION, ffheater::OtaMaintenance::imageMarker());
     nowPrefs.begin("ffnow-sec", false);
     if (nowPrefs.getBytesLength("parent") == 6) {
         uint8_t savedMac[6] = {};
@@ -261,7 +288,7 @@ void setup() {
     Serial.printf("Sensor STA MAC=%02X:%02X:%02X:%02X:%02X:%02X\n",
         ownMac[0],ownMac[1],ownMac[2],ownMac[3],ownMac[4],ownMac[5]);
     if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER) {
-        Serial.println("USB maintenance: NOW STATUS / NOW SET <32HEX> / NOW PARENT <MAC>");
+        Serial.println("USB maintenance: NOW STATUS / NOW SET <32HEX> / NOW PARENT <MAC> / OTA STATUS / OTA INIT / OTA RESET");
         const uint32_t windowMs = keyReady ? 15000 : 120000;
         const uint32_t windowStart = millis();
         while (millis() - windowStart < windowMs) { pollSensorSerial(); delay(10); }
@@ -362,8 +389,12 @@ void setup() {
             incoming.config.magic != ffheater::CONFIG_MAGIC ||
             incoming.config.version != ffheater::CONFIG_VERSION ||
             (incoming.config.op != ffheater::CONFIG_GET &&
-             incoming.config.op != ffheater::CONFIG_SET)) continue;
+             incoming.config.op != ffheater::CONFIG_SET &&
+             incoming.config.op != ffheater::CONFIG_OTA)) continue;
         replyToConfig(incoming);
+        // AP startup failures that latched maintenance also need service()
+        // to clean up and restart, rather than going directly to deep sleep.
+        if (sensorOta.active()) return;
         break;
     }
     esp_sleep_enable_timer_wakeup(uint64_t(sensorSettings.sleepSeconds) * 1000000ULL);
@@ -371,4 +402,6 @@ void setup() {
 }
 
 void loop() {
+    if (sensorOta.active()) sensorOta.service(millis(), true);
+    delay(10);
 }
